@@ -691,6 +691,34 @@ def format_client_display(name: str, honorific: str = "様") -> str:
             return cleaned
     return f"{cleaned} {honorific}"
 
+def format_project_name_for_message(name: str) -> str:
+    """
+    管理用の案件名から、末尾（または先頭）に付与された日付コード（例: _20261202, _261202, -2026-12-02, _1202 等）を
+    本文表示用に自動除去する。元の管理用案件名はそのまま保持される。
+    """
+    if not name:
+        return ""
+    cleaned = name.strip()
+    # 末尾の8桁/6桁日付（例: _20261202, -2026-12-02, _261202, 半角/全角スペース+20261202）
+    cleaned = re.sub(
+        r'[\s_\-＿－]+(?:20\d{2}[_\-/]?(?:0[1-9]|1[0-2])[_\-/]?(?:0[1-9]|[12]\d|3[01])|\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$',
+        '',
+        cleaned
+    )
+    # 末尾の区切り記号付き4桁月日（例: _1202, -1202）※「イベント 2026」のようなスペース+西暦は誤除去しない
+    cleaned = re.sub(
+        r'[_\-＿－]+(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$',
+        '',
+        cleaned
+    )
+    # 先頭の8桁日付プレフィックス（例: 20261202_15秒TVCM）
+    cleaned = re.sub(
+        r'^(?:20\d{2}[_\-/]?(?:0[1-9]|1[0-2])[_\-/]?(?:0[1-9]|[12]\d|3[01]))[\s_\-＿－]+',
+        '',
+        cleaned
+    )
+    return cleaned.strip() if cleaned.strip() else name.strip()
+
 # ==========================================
 # 依頼メッセージからのスマート自動解析エンジン
 # ==========================================
@@ -906,6 +934,9 @@ def apply_parsed_inquiry_to_session(parsed: dict):
     # 納期（日付 & 時間帯）
     if parsed.get("delivery_date"):
         d_val = parsed["delivery_date"]
+        st.session_state["d_mode_single"] = "📅 カレンダー"
+        st.session_state["d_mode_common"] = "📅 カレンダー"
+        st.session_state["d_mode_1"] = "📅 カレンダー"
         st.session_state["d_date_single"] = d_val
         st.session_state["d_date_common"] = d_val
         st.session_state["d_date_1"] = d_val
@@ -928,8 +959,9 @@ def clear_quote_widget_keys():
             "cm_pat_", "cm_price_", "cm_cnt_", "cm_cond_", "cm_adj_custom_",
             "fixed_sel_", "fn_", "fp_", "fc_", "wh_",
             "sched_del_", "sched_han_", "sched_rec_",
-            "d_date_", "d_time_", "d_custom_", "h_rcv_", "h_rcv_sel_", "h_rcv_custom_", "h_date_", "h_time_",
-            "w_date_", "w_time_", "w_custom_", "del_w_", "work_day_ids_", "next_work_day_id_",
+            "d_mode_", "d_tbd_", "d_free_", "d_date_", "d_time_", "d_custom_",
+            "h_mode_", "h_tbd_", "h_free_", "h_rcv_", "h_rcv_sel_", "h_rcv_custom_", "h_date_", "h_time_",
+            "w_mode_", "w_tbd_", "w_free_", "w_date_", "w_time_", "w_custom_", "del_w_", "work_day_ids_", "next_work_day_id_",
             "s_chk_", "m_chk_", "f_chk_", "free_delivery_input", "free_handover_input", "free_work_input",
             "quote_tax_option", "quote_sched_mode", "quote_sched_disp_style", "quote_sched_res_type", "quote_inc_delay_note",
             "chk_inc_work_contents", "chk_task1", "chk_task2", "chk_task3", "chk_task4", "txt_custom_task",
@@ -1245,8 +1277,9 @@ def save_current_project_data(force_as_new: bool = False, target_id: str = None)
     schedule_items_data = {}
     for k, v in list(st.session_state.items()):
         if any(k.startswith(pfx) for pfx in [
-            "d_date_", "d_time_", "d_custom_", "h_rcv_", "h_rcv_sel_", "h_rcv_custom_",
-            "h_date_", "h_time_", "w_date_", "w_time_", "w_custom_",
+            "d_mode_", "d_tbd_", "d_free_", "d_date_", "d_time_", "d_custom_",
+            "h_mode_", "h_tbd_", "h_free_", "h_rcv_", "h_rcv_sel_", "h_rcv_custom_", "h_date_", "h_time_",
+            "w_mode_", "w_tbd_", "w_free_", "w_date_", "w_time_", "w_custom_",
             "work_day_ids_", "next_work_day_id_"
         ]):
             if isinstance(v, (datetime.date, datetime.datetime)):
@@ -1503,28 +1536,70 @@ def render_schedule_inputs(
     if show_title and item_title:
         st.markdown(f'<div style="font-weight: 700; color: #0F766E; font-size: 1.05rem; margin-bottom: 0.7rem; border-bottom: 1px solid #CCFBF1; padding-bottom: 0.3rem;">📌 {item_title}</div>', unsafe_allow_html=True)
 
-    # 1. 希望納期
+    # 1. 希望納期（カレンダー / 未定・要相談 / 個別入力）
     st.markdown("🎯 **ご希望納期**")
-    col_d1, col_d2 = st.columns([3, 2])
-    with col_d1:
-        del_date = st.date_input("ご希望納期の日付", value=today + datetime.timedelta(days=default_del_days), key=f"d_date_{item_key}")
-    with col_d2:
-        del_time = st.selectbox("納期の時間帯", TIME_OPTIONS, key=f"d_time_{item_key}")
+    d_mode_key = f"d_mode_{item_key}"
+    d_mode_opts = ["📅 カレンダー", "❓ 未定・要相談", "✏️ 個別入力"]
+    if d_mode_key not in st.session_state or st.session_state[d_mode_key] not in d_mode_opts:
+        st.session_state[d_mode_key] = d_mode_opts[0]
+    d_mode = st.radio(
+        "ご希望納期の入力方法",
+        d_mode_opts,
+        horizontal=True,
+        label_visibility="collapsed",
+        key=d_mode_key
+    )
 
-    if del_time == "✏️ 直接入力":
-        del_custom = st.text_input("具体的な納期時間", value="18:00まで", key=f"d_custom_{item_key}")
-        del_text = f"{format_date_jp(del_date)} {del_custom.strip()}"
+    if d_mode == "📅 カレンダー":
+        col_d1, col_d2 = st.columns([3, 2])
+        with col_d1:
+            del_date = st.date_input("ご希望納期の日付", value=today + datetime.timedelta(days=default_del_days), key=f"d_date_{item_key}")
+        with col_d2:
+            del_time = st.selectbox("納期の時間帯", TIME_OPTIONS, key=f"d_time_{item_key}")
+
+        if del_time == "✏️ 直接入力":
+            del_custom = st.text_input("具体的な納期時間", value="18:00まで", key=f"d_custom_{item_key}")
+            del_text = f"{format_date_jp(del_date)} {del_custom.strip()}"
+        else:
+            del_text = f"{format_date_jp(del_date)} {del_time}"
+    elif d_mode == "❓ 未定・要相談":
+        del_tbd_opts = [
+            "未定（確定次第ご相談）",
+            "要相談",
+            "未定",
+            "素材ご搬入後、2〜3日以内",
+            "素材ご搬入後、1週間以内"
+        ]
+        del_text = st.selectbox("納期の表記を選択", del_tbd_opts, key=f"d_tbd_{item_key}")
     else:
-        del_text = f"{format_date_jp(del_date)} {del_time}"
+        d_free_key = f"d_free_{item_key}"
+        if d_free_key not in st.session_state:
+            st.session_state[d_free_key] = "未定"
+        del_text = st.text_input(
+            "ご希望納期（個別入力）",
+            placeholder="例：12月中旬ごろ / 要相談 / 素材受領後3営業日",
+            key=d_free_key
+        ).strip()
 
-    # 2. データご搬入
-    col_h_hdr1, col_h_hdr2 = st.columns([3, 2])
-    with col_h_hdr1:
-        st.markdown("📦 **データご搬入**")
-    with col_h_hdr2:
-        is_received = st.checkbox("素材受領済み（搬入済み）", value=False, key=f"h_rcv_{item_key}", help="すでに素材・データを受け取り済みの場合はチェックしてください")
+    # 2. データご搬入（カレンダー / 受領済み / 未定・要相談 / 個別入力）
+    st.markdown("📦 **データご搬入**")
+    h_mode_key = f"h_mode_{item_key}"
+    h_mode_opts = ["📅 カレンダー", "✅ 受領済み", "❓ 未定・要相談", "✏️ 個別入力"]
+    if h_mode_key not in st.session_state or st.session_state[h_mode_key] not in h_mode_opts:
+        if st.session_state.get(f"h_rcv_{item_key}", False):
+            st.session_state[h_mode_key] = "✅ 受領済み"
+        else:
+            st.session_state[h_mode_key] = h_mode_opts[0]
+    h_mode = st.radio(
+        "データご搬入の入力方法",
+        h_mode_opts,
+        horizontal=True,
+        label_visibility="collapsed",
+        key=h_mode_key
+    )
+    is_received = (h_mode == "✅ 受領済み")
 
-    if is_received:
+    if h_mode == "✅ 受領済み":
         col_r1, col_r2 = st.columns([3, 2])
         with col_r1:
             rcv_status = st.selectbox(
@@ -1538,63 +1613,111 @@ def render_schedule_inputs(
             else:
                 han_text = rcv_status
                 st.caption(f"※メッセージには「・データご搬入： {han_text}」と記載されます。")
-    else:
+    elif h_mode == "📅 カレンダー":
         col_h1, col_h2 = st.columns([3, 2])
         with col_h1:
             han_date = st.date_input("データご搬入日", value=today + datetime.timedelta(days=default_han_days), key=f"h_date_{item_key}")
         with col_h2:
             han_time = st.text_input("搬入時間・メモ", value="21:30ごろ", key=f"h_time_{item_key}")
         han_text = f"{format_date_jp(han_date)} {han_time}".strip()
+    elif h_mode == "❓ 未定・要相談":
+        han_tbd_opts = [
+            "未定（確定次第ご連絡ください）",
+            "要相談",
+            "未定",
+            "ご準備でき次第"
+        ]
+        han_text = st.selectbox("搬入日の表記を選択", han_tbd_opts, key=f"h_tbd_{item_key}")
+    else:
+        h_free_key = f"h_free_{item_key}"
+        if h_free_key not in st.session_state:
+            st.session_state[h_free_key] = "未定"
+        han_text = st.text_input(
+            "データご搬入（個別入力）",
+            placeholder="例：来週頭ごろ / 撮影終了後すぐ / 未定",
+            key=h_free_key
+        ).strip()
 
-    # 3. 作業予定日（何日でも追加可能）
+    # 3. 作業予定日（カレンダー（複数日対応） / 未定・要相談 / 個別入力）
     st.markdown("🛠️ **作業予定日**（大型案件や別日作業に対応）")
-    w_ids = get_work_day_ids(item_key)
-    work_parts = []
-
-    for idx, w_id in enumerate(w_ids):
-        day_num = idx + 1
-        day_label = f"作業日（{day_num}日目）" if len(w_ids) > 1 else "作業予定日"
-
-        if len(w_ids) > 1:
-            c_w1, c_w2, c_w3 = st.columns([3, 2, 1])
-        else:
-            c_w1, c_w2 = st.columns([3, 2])
-            c_w3 = None
-
-        with c_w1:
-            w_date = st.date_input(
-                day_label,
-                value=today + datetime.timedelta(days=default_work_days_offset + idx),
-                key=f"w_date_{item_key}_{w_id}"
-            )
-        with c_w2:
-            def_t_idx = min(idx, len(WORK_TIME_OPTIONS) - 2)
-            w_time = st.selectbox(
-                f"時間帯（{day_num}日目）" if len(w_ids) > 1 else "作業時間帯",
-                WORK_TIME_OPTIONS,
-                index=def_t_idx,
-                key=f"w_time_{item_key}_{w_id}"
-            )
-        if c_w3 is not None:
-            with c_w3:
-                st.write("")
-                st.write("")
-                st.button("🗑️", key=f"del_w_{item_key}_{w_id}", help=f"{day_num}日目を削除", on_click=remove_work_day, args=(item_key, w_id))
-
-        if w_time == "✏️ 直接入力":
-            w_custom = st.text_input(f"具体的な作業時間（{day_num}日目）", value="夜", key=f"w_custom_{item_key}_{w_id}")
-            work_parts.append(f"{format_date_jp(w_date)} {w_custom.strip()}")
-        else:
-            work_parts.append(f"{format_date_jp(w_date)} {w_time}")
-
-    st.button(
-        f"➕ 作業予定日を追加（{len(w_ids) + 1}日目）",
-        key=f"add_w_btn_{item_key}",
-        on_click=add_work_day,
-        args=(item_key,)
+    w_mode_key = f"w_mode_{item_key}"
+    w_mode_opts = ["📅 カレンダー", "❓ 未定・要相談", "✏️ 個別入力"]
+    if w_mode_key not in st.session_state or st.session_state[w_mode_key] not in w_mode_opts:
+        st.session_state[w_mode_key] = w_mode_opts[0]
+    w_mode = st.radio(
+        "作業予定日の入力方法",
+        w_mode_opts,
+        horizontal=True,
+        label_visibility="collapsed",
+        key=w_mode_key
     )
 
-    work_text = "、".join(work_parts)
+    if w_mode == "📅 カレンダー":
+        w_ids = get_work_day_ids(item_key)
+        work_parts = []
+
+        for idx, w_id in enumerate(w_ids):
+            day_num = idx + 1
+            day_label = f"作業日（{day_num}日目）" if len(w_ids) > 1 else "作業予定日"
+
+            if len(w_ids) > 1:
+                c_w1, c_w2, c_w3 = st.columns([3, 2, 1])
+            else:
+                c_w1, c_w2 = st.columns([3, 2])
+                c_w3 = None
+
+            with c_w1:
+                w_date = st.date_input(
+                    day_label,
+                    value=today + datetime.timedelta(days=default_work_days_offset + idx),
+                    key=f"w_date_{item_key}_{w_id}"
+                )
+            with c_w2:
+                def_t_idx = min(idx, len(WORK_TIME_OPTIONS) - 2)
+                w_time = st.selectbox(
+                    f"時間帯（{day_num}日目）" if len(w_ids) > 1 else "作業時間帯",
+                    WORK_TIME_OPTIONS,
+                    index=def_t_idx,
+                    key=f"w_time_{item_key}_{w_id}"
+                )
+            if c_w3 is not None:
+                with c_w3:
+                    st.write("")
+                    st.write("")
+                    st.button("🗑️", key=f"del_w_{item_key}_{w_id}", help=f"{day_num}日目を削除", on_click=remove_work_day, args=(item_key, w_id))
+
+            if w_time == "✏️ 直接入力":
+                w_custom = st.text_input(f"具体的な作業時間（{day_num}日目）", value="夜", key=f"w_custom_{item_key}_{w_id}")
+                work_parts.append(f"{format_date_jp(w_date)} {w_custom.strip()}")
+            else:
+                work_parts.append(f"{format_date_jp(w_date)} {w_time}")
+
+        st.button(
+            f"➕ 作業予定日を追加（{len(w_ids) + 1}日目）",
+            key=f"add_w_btn_{item_key}",
+            on_click=add_work_day,
+            args=(item_key,)
+        )
+
+        work_text = "、".join(work_parts)
+    elif w_mode == "❓ 未定・要相談":
+        work_tbd_opts = [
+            "データご搬入後に調整",
+            "未定（搬入日確定後に決定）",
+            "要相談",
+            "未定"
+        ]
+        work_text = st.selectbox("作業予定日の表記を選択", work_tbd_opts, key=f"w_tbd_{item_key}")
+    else:
+        w_free_key = f"w_free_{item_key}"
+        if w_free_key not in st.session_state:
+            st.session_state[w_free_key] = "未定"
+        work_text = st.text_input(
+            "作業予定日（個別入力）",
+            placeholder="例：ご搬入の翌日〜翌々日 / 12月中旬 / 未定",
+            key=w_free_key
+        ).strip()
+
     return {
         "title": item_title,
         "delivery": del_text,
@@ -2342,6 +2465,9 @@ with tab1:
             on_change=sync_project_name,
             args=("t1_project_name",)
         )
+        _preview_clean_proj = format_project_name_for_message(project_title)
+        if project_title.strip() and _preview_clean_proj != project_title.strip():
+            st.caption(f"📝 メッセージ本文での表記：**「{_preview_clean_proj}」**（管理用の日付コードは自動で省かれます）")
 
         genres_list = [
             "番組",
@@ -2542,7 +2668,7 @@ with tab1:
                     item_price_base = final_unit_price * cm_count
 
                     cond_note = f"（{selected_cm_cond.split('（')[0]}）" if ("±0円" not in selected_cm_cond and "手動" not in selected_cm_cond) else ""
-                    item_detail_text = f"CM（15秒・30秒）{cond_note}（{final_unit_price:,}円/本）× {cm_count}本"
+                    item_detail_text = f"CM{cond_note}（{final_unit_price:,}円/本）× {cm_count}本"
                     if cm_adj_price != 0:
                         item_breakdown_text = f"（単価 {u_price:,}円 ＋ 補正 {cm_adj_price:+,}円）× {cm_count}本 = {item_price_base:,}円"
                     else:
@@ -2751,7 +2877,7 @@ with tab1:
         sched_display_style = "📋 案件ごとにまとめて表示（おすすめ）"
 
         if "案件ごとに個別に設定" in schedule_mode:
-            st.caption("💡 各案件ごとに納期・搬入日・作業予定日を設定できます。大型案件で作業が複数日にまたがる場合は「➕ 作業予定日を追加」で2日目、3日目…と追加できます。")
+            st.caption("💡 各案件の納期・搬入日・作業予定日ごとに「📅 カレンダー」「❓ 未定・要相談」「✏️ 個別入力」を切り替えられます。作業が複数日にまたがる場合は「➕ 作業予定日を追加」で追加できます。")
             for idx, res in enumerate(items_calculation_results):
                 item_id = res["id"]
                 item_key = f"item_{item_id}"
@@ -2794,7 +2920,9 @@ with tab1:
         elif "全案件まとめて共通設定" in schedule_mode or "カレンダーから設定" in schedule_mode:
             with st.container(border=True):
                 if num_items > 1:
-                    st.caption("全案件共通のスケジュールを設定します。")
+                    st.caption("💡 全案件共通のスケジュールを設定します。各項目で「📅 カレンダー」「❓ 未定・要相談」「✏️ 個別入力」を個別に切り替えられます。")
+                else:
+                    st.caption("💡 各項目ごとに「📅 カレンダー」「❓ 未定・要相談」「✏️ 個別入力」を個別に切り替えられます。")
                 common_data = render_schedule_inputs(
                     item_key="common" if num_items > 1 else "single",
                     item_title="制作スケジュール",
@@ -3063,7 +3191,8 @@ with tab1:
         client_display_name = format_client_display(client_name, client_honorific)
         client_header = f"{client_display_name}\n\n" if client_display_name else ""
         client_header_short = f"{client_display_name}\n" if client_display_name else ""
-        project_display = f"「{project_title.strip()}」" if project_title.strip() else ""
+        msg_project_title = format_project_name_for_message(project_title)
+        project_display = f"「{msg_project_title}」の" if msg_project_title else ""
 
         # スケジュールブロック作成
         schedule_main_text = ""
@@ -3256,9 +3385,9 @@ with tab1:
 
         # パターン1: ココナラ・クラウドソーシング特化型
         if is_new_t1:
-            greet_coconala = f"{client_header}はじめまして。この度はお声がけいただき誠にありがとうございます！\nご相談いただきました{project_display}音声編集（MA）のお見積もり・スケジュール案をご案内いたします。"
+            greet_coconala = f"{client_header}はじめまして。この度はお声がけいただき誠にありがとうございます！\nご相談いただきました{project_display}MAのお見積もり・スケジュール案をご案内いたします。"
         else:
-            greet_coconala = f"{client_header}いつもお世話になっております。\nご相談いただきました{project_display}音声編集（MA）のお見積もり・スケジュール案をお送りいたします。"
+            greet_coconala = f"{client_header}いつもお世話になっております。\nご相談いただきました{project_display}MAのお見積もり・スケジュール案をお送りいたします。"
 
         quote_msg_coconala = f"""{greet_coconala}
 
@@ -3280,9 +3409,9 @@ with tab1:
             simple_sched_note = ""
 
         if is_new_t1:
-            greet_simple = f"{client_header_short}はじめまして！お問い合わせいただきありがとうございます。\nご相談いただきました{project_display}音声編集（MA）のお見積もりです。"
+            greet_simple = f"{client_header_short}はじめまして！お問い合わせいただきありがとうございます。\nご相談いただきました{project_display}MAのお見積もりです。"
         else:
-            greet_simple = f"{client_header_short}お世話になっております！\nご相談いただきました{project_display}音声編集（MA）のお見積もりです。"
+            greet_simple = f"{client_header_short}お世話になっております！\nご相談いただきました{project_display}MAのお見積もりです。"
 
         quote_msg_simple = f"""{greet_simple}
 
@@ -3294,9 +3423,9 @@ with tab1:
 
         # パターン3: ビジネスメール・詳細版
         if is_new_t1:
-            greet_detailed = f"{client_header}初めまして。この度はお問い合わせいただき誠にありがとうございます。\nご相談いただきました{project_display}音声編集（MA）につきまして、お見積もりと制作進行案をご案内申し上げます。"
+            greet_detailed = f"{client_header}初めまして。この度はお問い合わせいただき誠にありがとうございます。\nご相談いただきました{project_display}MAにつきまして、お見積もりと制作進行案をご案内申し上げます。"
         else:
-            greet_detailed = f"{client_header}いつもお世話になっております。\nご相談いただきました{project_display}音声編集（MA）につきまして、お見積もりと制作進行案をご案内申し上げます。"
+            greet_detailed = f"{client_header}いつもお世話になっております。\nご相談いただきました{project_display}MAにつきまして、お見積もりと制作進行案をご案内申し上げます。"
 
         quote_msg_detailed = f"""{greet_detailed}
 
@@ -3483,7 +3612,8 @@ with tab2:
     def generate_comm_msg(tone: str) -> str:
         c_disp = format_client_display(comm_client_name, comm_client_honorific)
         c_header = f"{c_disp}\n\n" if c_disp else ""
-        proj_prefix = f"「{comm_project_name.strip()}」の" if comm_project_name.strip() else ""
+        clean_comm_proj = format_project_name_for_message(comm_project_name)
+        proj_prefix = f"「{clean_comm_proj}」の" if clean_comm_proj else ""
 
         url_lines = []
         if comm_url.strip():
@@ -3828,7 +3958,8 @@ with tab3:
     c_eval_disp = format_client_display(eval_client_name, eval_client_honorific)
     eval_hdr = f"{c_eval_disp}\n\n" if c_eval_disp else ""
     eval_hdr_short = f"{c_eval_disp}\n" if c_eval_disp else ""
-    target_project = f"「{eval_project_name.strip()}」の" if eval_project_name.strip() else ""
+    clean_eval_proj = format_project_name_for_message(eval_project_name)
+    target_project = f"「{clean_eval_proj}」の" if clean_eval_proj else ""
     is_new_t3 = "初回" in eval_greet
 
     # アピール文（トーン別）
