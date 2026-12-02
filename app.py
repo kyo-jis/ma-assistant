@@ -3192,7 +3192,7 @@ with tab1:
         client_header = f"{client_display_name}\n\n" if client_display_name else ""
         client_header_short = f"{client_display_name}\n" if client_display_name else ""
         msg_project_title = format_project_name_for_message(project_title)
-        project_display = f"「{msg_project_title}」の" if msg_project_title else ""
+        project_display = f"「{msg_project_title}」" if msg_project_title else ""
 
         # スケジュールブロック作成
         schedule_main_text = ""
