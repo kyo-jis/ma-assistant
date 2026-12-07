@@ -722,19 +722,207 @@ def format_project_name_for_message(name: str) -> str:
 # ==========================================
 # 依頼メッセージからのスマート自動解析エンジン
 # ==========================================
-def parse_inquiry_message(text: str) -> dict:
+def _parse_date_from_fragment(frag: str, today: datetime.date) -> datetime.date | None:
+    """行・フレーズから日付（絶対日付・相対日付・曜日指定）を抽出"""
+    if not frag:
+        return None
+    # 1. 明示的な日付（例: 2026/12/8, 2026年12月8日, 12/8, 12月8日）※2桁を先にマッチさせる
+    m_date = re.search(
+        r'(?<!\d)(?:(20\d{2})[年/\-])?\s*(1[0-2]|0?[1-9])(?:月|/)(3[01]|[12]\d|0?[1-9])日?(?!\d)',
+        frag
+    )
+    if m_date:
+        y = int(m_date.group(1)) if m_date.group(1) else today.year
+        mo = int(m_date.group(2))
+        da = int(m_date.group(3))
+        try:
+            d = datetime.date(y, mo, da)
+            # 年省略で半年以上過去なら翌年扱い（例: 12月下旬に「1/5」と書かれた場合）
+            if not m_date.group(1) and (today - d).days > 180:
+                d = datetime.date(y + 1, mo, da)
+            return d
+        except Exception:
+            pass
+
+    # 2. 相対日付（本日・今日・明日・あす・明後日・あさって）
+    if any(k in frag for k in ["明々後日", "しあさって"]):
+        return today + datetime.timedelta(days=3)
+    if any(k in frag for k in ["明後日", "あさって"]):
+        return today + datetime.timedelta(days=2)
+    if any(k in frag for k in ["明日", "あす", "あした", "翌日"]):
+        return today + datetime.timedelta(days=1)
+    if any(k in frag for k in ["本日", "今日", "きょう", "当日"]):
+        return today
+
+    # 3. 曜日指定（例: 来週月曜、今週金曜、水曜まで）
+    wd_map = {"月": 0, "火": 1, "水": 2, "木": 3, "金": 4, "土": 5, "日": 6}
+    m_wd = re.search(r'(来週|今週)?(?:の)?([月火水木金土日])曜', frag)
+    if m_wd:
+        target_wd = wd_map[m_wd.group(2)]
+        diff = (target_wd - today.weekday()) % 7
+        if m_wd.group(1) == "来週":
+            # 次の週の該当曜日
+            days_until_next_mon = 7 - today.weekday()
+            return today + datetime.timedelta(days=days_until_next_mon + target_wd)
+        if diff == 0 and m_wd.group(1) != "今週":
+            diff = 7
+        return today + datetime.timedelta(days=diff)
+
+    return None
+
+def _strip_date_tokens(frag: str) -> str:
+    """日付表現・ラベル部分を除去して時間帯テキストだけを残す"""
+    s = frag
+    # ラベル除去（例: データ渡し→, 納期： など）
+    s = re.sub(
+        r'^.*?(?:データお?渡し|素材お?渡し|データ搬入|素材搬入|データ共有|素材共有|データ送付|素材送付|データ入稿|素材入稿|搬入日?|入稿日?|お渡し|希望納期|ご希望納期|納期|納品日?|完パケ|戻し|上がり|初稿|締切|締め切り|〆切|作業予定日?|作業日)\s*(?:は|が|を|について)?\s*[：:→➔⇒\-－~〜]?\s*',
+        '',
+        s
+    )
+    # 絶対日付 + 曜日括弧（例: 2026/12/8（火）, 12月8日(火)）
+    s = re.sub(
+        r'(?:20\d{2}[年/\-])?\s*(?:1[0-2]|0?[1-9])(?:月|/)(?:3[01]|[12]\d|0?[1-9])日?\s*(?:[（(][月火水木金土日]曜?[）)])?',
+        ' ',
+        s
+    )
+    # 相対日付・曜日
+    s = re.sub(r'(?:明々後日|しあさって|明後日|あさって|明日|あす|あした|翌日|本日|今日|きょう|当日|来週の?|今週の?|[月火水木金土日]曜日?)', ' ', s)
+    return s.strip()
+
+def _extract_delivery_time(frag: str) -> tuple[str, str]:
+    """
+    納期フレーズから (mode, value) を返す。
+    mode: "calendar_time" | "tbd" | "none"
+    """
+    if not frag:
+        return ("none", "")
+    # 未定・要相談系
+    if any(k in frag for k in ["未定", "未確定", "追って", "確認中"]):
+        return ("tbd", "未定（確定次第ご相談）")
+    if any(k in frag for k in ["要相談", "相談させて", "ご相談"]):
+        return ("tbd", "要相談")
+
+    rem = _strip_date_tokens(frag)
+
+    # 具体的な時刻（例: 18時まで, 18:00, 夜21:00ごろ, 23:59まで）
+    m_clock = re.search(
+        r'(早朝|朝|午前|昼|午後|夕方|夜|深夜)?\s*(\d{1,2})\s*(?::|時)\s*(\d{2})?(?:分)?\s*(まで|ごろ|頃|前後|くらい|ぐらい|メド|目処|希望)?',
+        rem
+    )
+    if m_clock:
+        prefix = m_clock.group(1) or ""
+        hr = int(m_clock.group(2))
+        mn = int(m_clock.group(3)) if m_clock.group(3) else 0
+        suffix = m_clock.group(4) or ""
+        if hr == 18 and mn == 0 and suffix in ["", "まで", "希望"] and not prefix:
+            return ("calendar_time", "18:00まで")
+        if ((hr == 23 and mn == 59) or (hr == 24 and mn == 0)) and not prefix:
+            return ("calendar_time", "23:59まで")
+        end_sfx = suffix if suffix in ["まで", "ごろ", "頃", "前後", "くらい", "ぐらい"] else "まで"
+        return ("calendar_time", f"{prefix}{hr:02d}:{mn:02d}{end_sfx}")
+
+    # 時間帯キーワード
+    if any(k in rem for k in ["午前中", "午前", "AM", "am"]):
+        return ("calendar_time", "午前中")
+    if "夕方" in rem:
+        return ("calendar_time", "夕方まで")
+    if "終日" in rem or re.search(r'(?:^|[\s、。])中(?:まで)?(?:$|[\s、。!！])', rem) or re.search(r'(?:[)）日]|本日|今日|明日|あす|明後日|あさって)\s*中(?:まで)?(?:$|[\s、。!！])', frag):
+        return ("calendar_time", "中（終日）")
+    if "日中" in rem:
+        return ("calendar_time", "日中")
+    if "深夜" in rem:
+        return ("calendar_time", "深夜まで")
+    if "夜" in rem:
+        return ("calendar_time", "夜まで")
+
+    return ("none", "")
+
+def _extract_handover_time(frag: str) -> tuple[str, str]:
+    """
+    データ搬入フレーズから (mode, value) を返す。
+    mode: "received" | "tbd" | "calendar_time" | "none"
+    """
+    if not frag:
+        return ("none", "")
+    # 受領済み判定（過去形・完了形）
+    if any(k in frag for k in ["お送りしました", "送付しました", "送りました", "共有しました", "アップしました", "アップロードしました", "添付しました", "送付済み", "共有済み", "受領済み", "搬入済み"]):
+        return ("received", "素材受領済み")
+    # 未定・要相談判定
+    if any(k in frag for k in ["未定", "未確定", "追って", "確認中"]):
+        return ("tbd", "未定（確定次第ご連絡ください）")
+    if any(k in frag for k in ["要相談", "相談させて", "ご相談"]):
+        return ("tbd", "要相談")
+
+    rem = _strip_date_tokens(frag)
+    # 具体的な時刻表現をそのまま綺麗に抽出（例: 夜21:00ごろ, 15時頃, 夕方17:30前後）
+    m_clock = re.search(
+        r'((?:早朝|朝|午前|昼|午後|夕方|夜|深夜)\s*\d{1,2}\s*(?::|時)\s*(?:\d{2})?(?:分)?\s*(?:ごろ|頃|前後|くらい|ぐらい|まで|以降|予定)?|\d{1,2}\s*(?::|時)\s*(?:\d{2})?(?:分)?\s*(?:ごろ|頃|前後|くらい|ぐらい|まで|以降|予定)?)',
+        rem
+    )
+    if m_clock:
+        val = re.sub(r'\s+', '', m_clock.group(1)).strip()
+        return ("calendar_time", val)
+
+    # 時間帯キーワード（例: 夕方ごろ, 午前中, 夜）
+    m_period = re.search(r'(午前中|午前|昼ごろ|昼頃|昼|午後|夕方ごろ|夕方頃|夕方|夜ごろ|夜頃|夜|深夜|終日|日中)', rem)
+    if m_period:
+        return ("calendar_time", m_period.group(1))
+
+    return ("none", "")
+
+def _infer_work_time_from_handover(han_time_str: str) -> str:
+    """搬入時間帯から適切な作業時間帯（WORK_TIME_OPTIONS）を推測"""
+    if not han_time_str:
+        return "夜"
+    if "深夜" in han_time_str:
+        return "深夜"
+    if "夜" in han_time_str:
+        return "夜"
+    m_hr = re.search(r'(\d{1,2})\s*(?::|時)', han_time_str)
+    if m_hr:
+        hr = int(m_hr.group(1))
+        if hr >= 23:
+            return "深夜"
+        if hr >= 19:
+            return "夜"
+        if hr >= 15:
+            return "夕方以降"
+        if hr >= 12:
+            return "午後"
+        return "午後"
+    if "夕方" in han_time_str:
+        return "夕方以降"
+    if "午前" in han_time_str or "朝" in han_time_str:
+        return "午後"
+    return "夜"
+
+def parse_inquiry_message(text: str, today: datetime.date | None = None) -> dict:
     """
     クライアントからのメール・相談メッセージから
-    案件情報（会社/氏名、案件名、尺、納期、作業内容、初回/リピート等）を高精度に抽出
+    案件情報（会社/氏名、案件名、ジャンル、尺/本数、搬入日、納期、作業予定日、作業内容、初回/リピート等）を高精度に抽出
     """
+    if today is None:
+        today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date()
+
     res = {
         "client_name": "",
         "honorific": "様",
         "project_name": "",
-        "duration": 15.0,
+        "duration": None,
+        "cm_count": None,
         "genre": "YouTube・配信",
+        "delivery_mode": None,     # "calendar" | "tbd" | None
         "delivery_date": None,
-        "delivery_time": "18:00",
+        "delivery_time": "",
+        "delivery_tbd": "",
+        "handover_mode": None,     # "calendar" | "received" | "tbd" | None
+        "handover_date": None,
+        "handover_time": "",
+        "handover_tbd": "",
+        "work_mode": None,         # "calendar" | "tbd" | None
+        "work_date": None,
+        "work_time": "",
+        "work_tbd": "",
         "greeting_type": GREETING_OPTIONS[0],
         "task_noise": True,
         "task_volume": True,
@@ -764,88 +952,218 @@ def parse_inquiry_message(text: str) -> dict:
                 break
     res["greeting_type"] = GREETING_OPTIONS[1] if is_new else GREETING_OPTIONS[0]
 
-    # 2. クライアント名（名乗り抽出）
+    # 2. クライアント名（名乗り抽出：文中の「〜ですが」「〜でしょうか」誤爆を防止）
     client_name = ""
+    non_name_words = [
+        "お願い", "ご連絡", "相談", "見積", "お伺い", "問い合わせ", "依頼", "恐縮", "スケジュール",
+        "都合", "タイト", "納期", "データ", "素材", "案件", "動画", "番組", "可能", "希望",
+        "予定", "未定", "程度", "前後", "ありがとう", "よろしく", "大丈夫", "問題", "確認",
+        "承知", "連絡", "急ぎ", "至急", "ほど", "くらい", "ぐらい", "ごろ", "頃", "CM", "MA",
+        "午前中", "日中", "調整中", "制作中", "終日"
+    ]
     for line in lines[:8]:
-        c_line = re.sub(r'^(?:いつも|大変|お世話になっております|初めまして|はじめまして|[、。！？\s])+', '', line)
-        m = re.search(r'(?:([^\s,、。]+(?:株式会社|合同会社|有限会社)[^\s,、。]*|[^\s,、。]+)の)?\s*([^\s,、。]{1,10})(?:と申します|です|より)', c_line)
+        c_line = re.sub(r'^(?:いつも|大変|お世話になっております|お世話になります|初めまして|はじめまして|[、。！？!\s])+', '', line)
+        # 「〜と申します」または文末の「〜です。/！/改行」（「ですが」「でしょうか」「ですので」を除外）
+        m = re.search(
+            r'(?:([^\s,、。]*(?:株式会社|合同会社|有限会社|プロダクション|制作|スタジオ|事務所)[^\s,、。]*|[^\s,、。]{2,15})の)?\s*([^\s,、。]{1,10})(?:と申します|です(?=[。！!\s]|$))',
+            c_line
+        )
         if m:
             comp = m.group(1).strip() if m.group(1) else ""
             p_name = m.group(2).strip()
-            if p_name not in ["お願い", "ご連絡", "相談", "見積もり", "お伺い", "問い合わせ", "依頼"] and not any(p_name.endswith(sfx) for sfx in ["様", "さん", "殿"]):
-                if comp:
-                    client_name = f"{comp} {p_name}"
-                else:
-                    client_name = p_name
+            if (
+                not any(ng in p_name for ng in non_name_words)
+                and not any(ng in comp for ng in ["スケジュール", "データ", "素材", "納期", "お願い", "都合"])
+                and not any(p_name.endswith(sfx) for sfx in ["様", "さん", "殿", "ごろ", "頃", "まで", "分", "秒", "本"])
+                and not re.search(r'\d', p_name)
+            ):
+                client_name = f"{comp} {p_name}" if comp else p_name
                 break
     res["client_name"] = client_name
 
-    # 3. 案件名
-    proj_name = ""
-    m_bracket = re.search(r'[「『【]([^」』】\n]{2,35})[」』】]', cleaned_text)
-    if m_bracket:
-        proj_name = m_bracket.group(1).strip()
+    # 3. ジャンル（案件名や尺の解釈より先に判定すると精度が高い）
+    if any(k in cleaned_text for k in ["ドラマ", "映画", "自主映画", "シネマ", "短編"]):
+        res["genre"] = "ドラマ・自主映画"
+    elif re.search(r'(?:TVCM|WebCM|CM|コマーシャル|15秒|30秒)', cleaned_text, re.IGNORECASE):
+        res["genre"] = "CM（15秒・30秒）"
+    elif any(k in cleaned_text for k in ["番組", "テレビ", "TV", "バラエティ", "特番"]):
+        res["genre"] = "番組"
     else:
-        m_word = re.search(r'([^\s,、。]{2,25}(?:対談動画|CM(?:動画)?|動画|番組|ラジオ|インタビュー|YouTube|PV|ボイスドラマ|ナレーション))', cleaned_text)
-        if m_word:
-            proj_name = m_word.group(1).strip()
+        res["genre"] = "YouTube・配信"
+
+    # 4. 案件名
+    proj_name = ""
+    ignore_brackets = {"急募", "至急", "ご相談", "相談", "ご依頼", "依頼", "お見積り", "お見積もり", "見積", "重要", "確認", "連絡"}
+    for m_b in re.finditer(r'[「『【]([^」』】\n]{2,35})[」』】]', cleaned_text):
+        cand_b = m_b.group(1).strip()
+        if cand_b not in ignore_brackets:
+            proj_name = cand_b
+            break
+    if not proj_name:
+        # 「CM（15秒）」「15秒TVCM」「新商品紹介の30秒CM動画」「〇〇対談動画」など
+        m_cm = re.search(
+            r'([^\s,、。]{0,20}(?:(?:15|30|60)秒\s*)?(?:TV|Web|WEB|ラジオ)?CM(?:[（(][^）)\n]{1,12}[）)])?(?:動画)?)',
+            cleaned_text
+        )
+        if m_cm and m_cm.group(1).strip():
+            proj_name = m_cm.group(1).strip()
         else:
-            m_of = re.search(r'([^\s,、。]{2,25})(?:の|について|に関する)?(?:MA(?:作業|編集)?|音声編集|整音|ミックス)', cleaned_text, re.IGNORECASE)
-            if m_of:
-                cand = m_of.group(1).strip()
-                if cand not in ["BGM", "SE", "効果音", "音源", "素材"]:
-                    proj_name = cand
+            m_word = re.search(
+                r'([^\s,、。]{2,25}(?:対談動画|動画|番組|ラジオ|インタビュー|YouTube|PV|ボイスドラマ|ナレーション))',
+                cleaned_text
+            )
+            if m_word:
+                proj_name = m_word.group(1).strip()
+            else:
+                m_of = re.search(
+                    r'([^\s,、。]{2,25}?)(?:の|について|に関する)?\s*(?:MA(?:作業|編集)?|音声編集|整音|ミックス)',
+                    cleaned_text,
+                    re.IGNORECASE
+                )
+                if m_of:
+                    cand = m_of.group(1).strip()
+                    if cand not in ["BGM", "SE", "効果音", "音源", "素材"]:
+                        proj_name = cand
     res["project_name"] = proj_name
 
-    # 4. 尺・分数
-    m_hour_min = re.search(r'(\d+)\s*(?:時間|h|hr)\s*(\d+)?\s*(?:分|min)?', cleaned_text, re.IGNORECASE)
-    m_min = re.search(r'(?:約|想定|尺)?\s*(\d+(?:\.\d+)?)\s*(?:分|min|m)(?:程度|前後|尺|間)?', cleaned_text, re.IGNORECASE)
-    m_tc = re.search(r'(\d{1,2}):(\d{2})(?::(\d{2}))?', cleaned_text)
+    # 5. 本数（CM等） & 尺・分数（時刻 21:00 を尺と誤認しないよう厳密化）
+    m_cnt = re.search(r'(?:計|合計)?\s*(\d{1,2})\s*本', cleaned_text)
+    if m_cnt:
+        res["cm_count"] = max(1, int(m_cnt.group(1)))
+
+    # スケジュール行を除いた本文から尺を抽出
+    sched_kw_any = (
+        "データ渡し", "データお渡し", "素材渡し", "素材お渡し", "データ搬入", "素材搬入", "搬入",
+        "入稿", "データ共有", "素材共有", "データ送付", "素材送付", "納期", "納品", "締切", "〆切", "作業予定", "作業日"
+    )
+    non_sched_text = "\n".join([l for l in lines if not any(k in l for k in sched_kw_any)])
+
+    m_hour_min = re.search(r'(\d+)\s*(?:時間|hr)\s*(\d+)?\s*(?:分|min)?', non_sched_text, re.IGNORECASE)
+    m_min = re.search(r'(?:約|想定|尺)?\s*(\d+(?:\.\d+)?)\s*(?:分|min(?:utes?)?)(?:程度|前後|尺|間)?', non_sched_text, re.IGNORECASE)
+    m_tc3 = re.search(r'(\d{1,2}):(\d{2}):(\d{2})', non_sched_text)
+    m_tc2 = re.search(r'(?:尺|長さ|時間|TC|タイムコード)[：:はが\s]*(\d{1,2}):(\d{2})', non_sched_text)
+
     if m_hour_min:
         h = int(m_hour_min.group(1))
         m = int(m_hour_min.group(2)) if m_hour_min.group(2) else 0
         res["duration"] = float(h * 60 + m)
     elif m_min:
         res["duration"] = float(m_min.group(1))
-    elif m_tc:
-        if m_tc.group(3):
-            res["duration"] = round(int(m_tc.group(1)) * 60 + int(m_tc.group(2)) + int(m_tc.group(3))/60.0, 1)
+    elif m_tc3:
+        res["duration"] = round(int(m_tc3.group(1)) * 60 + int(m_tc3.group(2)) + int(m_tc3.group(3)) / 60.0, 1)
+    elif m_tc2:
+        res["duration"] = round(int(m_tc2.group(1)) + int(m_tc2.group(2)) / 60.0, 1)
+    elif res["genre"] != "CM（15秒・30秒）":
+        m_sec = re.search(r'(\d+)\s*秒', non_sched_text)
+        if m_sec:
+            res["duration"] = max(0.5, round(int(m_sec.group(1)) / 60.0, 1))
+
+    # 6. スケジュール解析（データご搬入・ご希望納期・作業予定日を行ベースで正確に分離）
+    handover_kws = [
+        "データ渡し", "データお渡し", "素材渡し", "素材お渡し", "データ搬入", "素材搬入", "搬入",
+        "データ共有", "素材共有", "データ送付", "素材送付", "データ入稿", "素材入稿", "入稿",
+        "素材アップ", "データアップ", "ギガファイル", "お渡し"
+    ]
+    delivery_kws = [
+        "希望納期", "ご希望納期", "納期", "納品", "完パケ", "戻し", "上がり", "初稿",
+        "締切", "締め切り", "〆切", "デッドライン", "までにお願い", "までに欲し"
+    ]
+    work_kws = ["作業予定", "作業日", "MA日", "編集日"]
+
+    # 1行に「搬入：〇〇、納期：〇〇」のように両方書かれている場合は分割して解析（※日付の半角スラッシュ / は分割しない）
+    segments = []
+    for l in lines:
+        has_h = any(k in l for k in handover_kws)
+        has_d = any(k in l for k in delivery_kws)
+        if has_h and has_d:
+            parts = re.split(r'[、,／]|(?<!\d)/(?!\d)', l)
+            segments.extend([p.strip() for p in parts if p.strip()])
         else:
-            res["duration"] = round(int(m_tc.group(1)) + int(m_tc.group(2))/60.0, 1)
+            segments.append(l)
 
-    # 5. 希望納期（日付 & 時間）
-    today = datetime.date.today()
-    target_date = None
-    m_date = re.search(r'(?:(\d{4})[年/.-])?\s*(\d{1,2})[月/.-](\d{1,2})日?', cleaned_text)
-    if m_date:
-        y = int(m_date.group(1)) if m_date.group(1) else today.year
-        mo = int(m_date.group(2))
-        da = int(m_date.group(3))
-        try:
-            target_date = datetime.date(y, mo, da)
-            if not m_date.group(1) and target_date < today:
-                target_date = datetime.date(y + 1, mo, da)
-        except Exception:
-            pass
-    res["delivery_date"] = target_date
+    for seg in segments:
+        is_h = any(k in seg for k in handover_kws)
+        is_d = any(k in seg for k in delivery_kws)
+        is_w = any(k in seg for k in work_kws)
 
-    m_time = re.search(r'(\d{1,2})(?::|時)(\d{2})?(?:分)?(?:まで|頃|希望)?', cleaned_text)
-    t_str = "18:00"
-    if m_time:
-        hr = int(m_time.group(1))
-        mn = int(m_time.group(2)) if m_time.group(2) else 0
-        t_str = f"{hr:02d}:{mn:02d}"
-    res["delivery_time"] = t_str
+        if is_h and not is_d:
+            h_tmode, h_tval = _extract_handover_time(seg)
+            h_date = _parse_date_from_fragment(seg, today)
+            if h_tmode == "received":
+                res["handover_mode"] = "received"
+            elif h_tmode == "tbd" and h_date is None:
+                res["handover_mode"] = "tbd"
+                res["handover_tbd"] = h_tval
+            elif h_date is not None:
+                res["handover_mode"] = "calendar"
+                res["handover_date"] = h_date
+                if h_tmode == "calendar_time" and h_tval:
+                    res["handover_time"] = h_tval
 
-    # 6. ジャンル
-    if any(k in cleaned_text for k in ["ドラマ", "映画", "自主映画", "シネマ", "短編"]):
-        res["genre"] = "ドラマ・自主映画"
-    elif any(k in cleaned_text for k in ["CM", "15秒", "30秒", "コマーシャル"]):
-        res["genre"] = "CM（15秒・30秒）"
-    elif any(k in cleaned_text for k in ["番組", "テレビ", "TV", "バラエティ", "特番"]):
-        res["genre"] = "番組"
-    else:
-        res["genre"] = "YouTube・配信"
+        elif is_d:
+            d_tmode, d_tval = _extract_delivery_time(seg)
+            d_date = _parse_date_from_fragment(seg, today)
+            if d_tmode == "tbd" and d_date is None:
+                res["delivery_mode"] = "tbd"
+                res["delivery_tbd"] = d_tval
+            elif d_date is not None:
+                res["delivery_mode"] = "calendar"
+                res["delivery_date"] = d_date
+                if d_tmode == "calendar_time" and d_tval:
+                    res["delivery_time"] = d_tval
+                else:
+                    res["delivery_time"] = "中（終日）"
+
+        elif is_w:
+            w_date = _parse_date_from_fragment(seg, today)
+            if any(k in seg for k in ["未定", "要相談"]) and w_date is None:
+                res["work_mode"] = "tbd"
+                res["work_tbd"] = "要相談" if "要相談" in seg else "未定（搬入日確定後に決定）"
+            elif w_date is not None:
+                res["work_mode"] = "calendar"
+                res["work_date"] = w_date
+                _, w_tval = _extract_handover_time(seg)
+                res["work_time"] = w_tval if w_tval in WORK_TIME_OPTIONS else _infer_work_time_from_handover(w_tval)
+
+    # フォールバック：明示的な納期キーワードが無かった場合のみ、非搬入行から日付・時刻を探索
+    if res["delivery_mode"] is None:
+        for seg in segments:
+            if any(k in seg for k in handover_kws) or any(k in seg for k in work_kws):
+                continue
+            d_fb = _parse_date_from_fragment(seg, today)
+            if d_fb is not None:
+                res["delivery_mode"] = "calendar"
+                res["delivery_date"] = d_fb
+                d_tmode, d_tval = _extract_delivery_time(seg)
+                res["delivery_time"] = d_tval if (d_tmode == "calendar_time" and d_tval) else "中（終日）"
+                break
+
+    # 作業予定日のスマート推測（明示指定がない場合、搬入日・納期から整合性の取れた日付を自動セット）
+    if res["work_mode"] is None:
+        if res["handover_mode"] == "tbd" or res["delivery_mode"] == "tbd":
+            res["work_mode"] = "tbd"
+            res["work_tbd"] = "データご搬入後に調整"
+        elif res["handover_mode"] == "calendar" and res["handover_date"] is not None:
+            w_d = res["handover_date"]
+            if res["delivery_date"] is not None and w_d > res["delivery_date"]:
+                w_d = res["delivery_date"]
+            res["work_mode"] = "calendar"
+            res["work_date"] = w_d
+            res["work_time"] = _infer_work_time_from_handover(res["handover_time"])
+        elif res["handover_mode"] == "received":
+            res["work_mode"] = "calendar"
+            res["work_date"] = today
+            res["work_time"] = "夜"
+        elif res["delivery_mode"] == "calendar" and res["delivery_date"] is not None:
+            # 納期のみ判明している場合、納期より後にならないよう調整
+            if res["delivery_date"] <= today:
+                res["work_mode"] = "calendar"
+                res["work_date"] = res["delivery_date"]
+                res["work_time"] = "終日"
+            elif res["delivery_date"] == today + datetime.timedelta(days=1):
+                res["work_mode"] = "calendar"
+                res["work_date"] = today
+                res["work_time"] = "夜"
 
     # 7. 作業内容の検出
     res["task_noise"] = any(k in cleaned_text for k in ["ノイズ", "リップ", "空調", "部屋鳴り", "ヒス", "雑音", "整音", "クリック"])
@@ -880,6 +1198,8 @@ def parse_inquiry_message(text: str) -> dict:
 
 def apply_parsed_inquiry_to_session(parsed: dict):
     """解析結果を各セッションステートに一括適用（ウィジェット描画前のスクリプト冒頭で呼ぶこと）"""
+    summary_parts = []
+
     # クライアント名 & 敬称
     if parsed.get("client_name"):
         c_name = parsed["client_name"]
@@ -887,6 +1207,7 @@ def apply_parsed_inquiry_to_session(parsed: dict):
         st.session_state.t1_client_name = c_name
         st.session_state.t2_client_name = c_name
         st.session_state.t3_client_name = c_name
+        summary_parts.append(f"宛名: **{c_name}**")
 
     # 案件名
     if parsed.get("project_name"):
@@ -895,6 +1216,7 @@ def apply_parsed_inquiry_to_session(parsed: dict):
         st.session_state.t1_project_name = p_name
         st.session_state.t2_project_name = p_name
         st.session_state.t3_project_name = p_name
+        summary_parts.append(f"案件名: **{p_name}**")
 
     # 挨拶タイプ
     if parsed.get("greeting_type"):
@@ -905,16 +1227,29 @@ def apply_parsed_inquiry_to_session(parsed: dict):
         st.session_state.t3_greeting_choice = g_type
         st.session_state.sb_greeting_choice = g_type
 
-    # 尺 & ジャンル
-    dur = parsed.get("duration", 15.0)
+    # ジャンル・尺・本数
     genre = parsed.get("genre", "YouTube・配信")
+    dur = parsed.get("duration")
+    cm_count = parsed.get("cm_count")
+    first_id = 1
     if "quote_items" in st.session_state and st.session_state.quote_items:
         first_item = st.session_state.quote_items[0]
         first_id = first_item["id"]
         first_item["genre"] = genre
-        first_item["duration"] = dur
         st.session_state[f"genre_{first_id}"] = genre
-        st.session_state[f"dur_{first_id}"] = dur
+        if dur is not None:
+            first_item["duration"] = dur
+            st.session_state[f"dur_{first_id}"] = dur
+        if genre == "CM（15秒・30秒）":
+            cnt_val = cm_count if cm_count is not None else 1
+            first_item["cm_count"] = cnt_val
+            st.session_state[f"cm_cnt_{first_id}"] = cnt_val
+            summary_parts.append(f"ジャンル: **CM（{cnt_val}本）**")
+        else:
+            if dur is not None:
+                summary_parts.append(f"ジャンル: **{genre}（{dur:g}分）**")
+            else:
+                summary_parts.append(f"ジャンル: **{genre}**")
 
     # 作業内容
     st.session_state.chk_inc_work_contents = True
@@ -931,25 +1266,96 @@ def apply_parsed_inquiry_to_session(parsed: dict):
     if parsed.get("audio_spec"):
         st.session_state.quote_audio_spec = parsed["audio_spec"]
 
-    # 納期（日付 & 時間帯）
-    if parsed.get("delivery_date"):
+    # スケジュール対象キー（単体・共通・1本目アイテムすべて同期）
+    sched_item_keys = ["single", "common", f"item_{first_id}"]
+    has_any_sched = any([
+        parsed.get("delivery_mode"),
+        parsed.get("handover_mode"),
+        parsed.get("work_mode")
+    ])
+    if has_any_sched and len(st.session_state.get("quote_items", [])) == 1:
+        st.session_state.quote_sched_mode = "📅 カレンダーから設定（おすすめ）"
+
+    # 1) 希望納期
+    d_mode = parsed.get("delivery_mode")
+    if d_mode == "calendar" and parsed.get("delivery_date"):
         d_val = parsed["delivery_date"]
-        st.session_state["d_mode_single"] = "📅 カレンダー"
-        st.session_state["d_mode_common"] = "📅 カレンダー"
-        st.session_state["d_mode_1"] = "📅 カレンダー"
-        st.session_state["d_date_single"] = d_val
-        st.session_state["d_date_common"] = d_val
-        st.session_state["d_date_1"] = d_val
+        t_val = parsed.get("delivery_time") or "中（終日）"
+        for ik in sched_item_keys:
+            st.session_state[f"d_mode_{ik}"] = "📅 カレンダー"
+            st.session_state[f"d_date_{ik}"] = d_val
+            if t_val in TIME_OPTIONS:
+                st.session_state[f"d_time_{ik}"] = t_val
+            else:
+                st.session_state[f"d_time_{ik}"] = "✏️ 直接入力"
+                st.session_state[f"d_custom_{ik}"] = t_val
         st.session_state["s_chk_del"] = True
         st.session_state["m_chk_del"] = True
-    if parsed.get("delivery_time"):
-        t_val = parsed["delivery_time"]
-        for target_key in ["d_time_single", "d_time_common", "d_time_1"]:
-            if t_val in TIME_OPTIONS:
-                st.session_state[target_key] = t_val
+        summary_parts.append(f"納期: **{format_date_jp(d_val)} {t_val}**")
+    elif d_mode == "tbd":
+        tbd_val = parsed.get("delivery_tbd") or "要相談"
+        for ik in sched_item_keys:
+            st.session_state[f"d_mode_{ik}"] = "❓ 未定・要相談"
+            st.session_state[f"d_tbd_{ik}"] = tbd_val
+        st.session_state["s_chk_del"] = True
+        st.session_state["m_chk_del"] = True
+        summary_parts.append(f"納期: **{tbd_val}**")
+
+    # 2) データご搬入
+    h_mode = parsed.get("handover_mode")
+    if h_mode == "calendar" and parsed.get("handover_date"):
+        h_val = parsed["handover_date"]
+        ht_val = parsed.get("handover_time") or ""
+        for ik in sched_item_keys:
+            st.session_state[f"h_mode_{ik}"] = "📅 カレンダー"
+            st.session_state[f"h_date_{ik}"] = h_val
+            st.session_state[f"h_time_{ik}"] = ht_val
+        st.session_state["s_chk_han"] = True
+        st.session_state["m_chk_han"] = True
+        summary_parts.append(f"搬入: **{format_date_jp(h_val)} {ht_val}**".strip())
+    elif h_mode == "received":
+        for ik in sched_item_keys:
+            st.session_state[f"h_mode_{ik}"] = "✅ 受領済み"
+            st.session_state[f"h_rcv_sel_{ik}"] = "素材受領済み"
+        st.session_state["s_chk_han"] = True
+        st.session_state["m_chk_han"] = True
+        summary_parts.append("搬入: **素材受領済み**")
+    elif h_mode == "tbd":
+        htbd_val = parsed.get("handover_tbd") or "未定（確定次第ご連絡ください）"
+        for ik in sched_item_keys:
+            st.session_state[f"h_mode_{ik}"] = "❓ 未定・要相談"
+            st.session_state[f"h_tbd_{ik}"] = htbd_val
+        st.session_state["s_chk_han"] = True
+        st.session_state["m_chk_han"] = True
+        summary_parts.append(f"搬入: **{htbd_val}**")
+
+    # 3) 作業予定日
+    w_mode = parsed.get("work_mode")
+    if w_mode == "calendar" and parsed.get("work_date"):
+        w_val = parsed["work_date"]
+        wt_val = parsed.get("work_time") or "夜"
+        for ik in sched_item_keys:
+            st.session_state[f"w_mode_{ik}"] = "📅 カレンダー"
+            st.session_state[f"work_day_ids_{ik}"] = [1]
+            st.session_state[f"w_date_{ik}_1"] = w_val
+            if wt_val in WORK_TIME_OPTIONS:
+                st.session_state[f"w_time_{ik}_1"] = wt_val
             else:
-                st.session_state[target_key] = "✏️ 直接入力"
-                st.session_state[target_key.replace("time", "custom")] = t_val
+                st.session_state[f"w_time_{ik}_1"] = "✏️ 直接入力"
+                st.session_state[f"w_custom_{ik}_1"] = wt_val
+        st.session_state["s_chk_wrk"] = True
+        st.session_state["m_chk_wrk"] = True
+        summary_parts.append(f"作業予定: **{format_date_jp(w_val)} {wt_val}**")
+    elif w_mode == "tbd":
+        wtbd_val = parsed.get("work_tbd") or "データご搬入後に調整"
+        for ik in sched_item_keys:
+            st.session_state[f"w_mode_{ik}"] = "❓ 未定・要相談"
+            st.session_state[f"w_tbd_{ik}"] = wtbd_val
+        st.session_state["s_chk_wrk"] = True
+        st.session_state["m_chk_wrk"] = True
+        summary_parts.append(f"作業予定: **{wtbd_val}**")
+
+    st.session_state["last_parse_summary"] = " ／ ".join(summary_parts)
 
 def clear_quote_widget_keys():
     keys_to_delete = [
@@ -1962,6 +2368,10 @@ def calc_duration_price(minutes: float, is_drama: bool = False) -> tuple[int, fl
 # ==========================================
 # 依頼文からのスマート解析結果が保留されている場合、UI描画前にセッションに一括反映
 # ==========================================
+if st.session_state.pop("pending_clear_inquiry", False):
+    st.session_state["raw_inquiry_textarea"] = ""
+    st.session_state.pop("last_parse_summary", None)
+
 if "pending_inquiry_parsed" in st.session_state:
     _pending_parsed = st.session_state.pop("pending_inquiry_parsed")
     apply_parsed_inquiry_to_session(_pending_parsed)
@@ -2407,18 +2817,18 @@ with tab1:
         """, unsafe_allow_html=True)
 
         # 依頼メッセージからの一括自動入力（スマート解析）
-        with st.expander("📥 依頼文・相談メッセージから一括自動入力（スマート解析）", expanded=False):
+        with st.expander("📥 依頼文・相談メッセージから一括自動入力（スマート解析）", expanded=bool(st.session_state.get("last_parse_summary"))):
             st.markdown(
                 '<div style="font-size: 0.82rem; color: #475569; margin-bottom: 0.5rem; line-height: 1.5;">'
-                'クライアントから届いたメールやココナラ・ランサーズ等の相談文を貼り付けると、'
-                '<b>会社/氏名・案件名・尺（分）・希望納期・作業内容・初回/リピート</b>を自動解析して各入力欄へ一発セットします。'
+                'クライアントから届いたメールやチャット文をそのまま貼り付けると、'
+                '<b>会社/氏名・案件名・ジャンル/尺/本数・データ搬入日・希望納期・作業予定日・作業内容・初回/リピート</b>を自動解析して各入力欄へ一発セットします。'
                 '</div>',
                 unsafe_allow_html=True
             )
             raw_msg_input = st.text_area(
                 "相談・依頼メッセージを貼り付け",
-                height=110,
-                placeholder="例：\n山田様\nいつもお世話になっております。株式会社ABCの田中です。\n「YouTube対談動画（第2回）」のMAをお願いできますでしょうか。\n尺は約20分程度です。\nノイズ除去とBGMの音量バランス調整をお願いしたく、ラウドネスは-24LKFS希望です。\n納期は12/10（水）18時まででお願いできますでしょうか。",
+                height=115,
+                placeholder="例：\nCM（15秒）MAをお願いしたいのですが、スケジュールのご都合はいかがでしょうか？\n\nデータ渡し→本日 夜21:00ごろ\n納期→あす12/8（火）中\n\nタイトなスケジュールで恐縮ですが、よろしくお願いします。",
                 key="raw_inquiry_textarea"
             )
             col_parse_btn1, col_parse_btn2 = st.columns([1, 1])
@@ -2433,8 +2843,10 @@ with tab1:
                         st.rerun()
             with col_parse_btn2:
                 if st.button("🧹 貼り付け枠をクリア", use_container_width=True, key="btn_clear_parse"):
-                    st.session_state.raw_inquiry_textarea = ""
+                    st.session_state["pending_clear_inquiry"] = True
                     st.rerun()
+            if st.session_state.get("last_parse_summary"):
+                st.success(f"✨ 自動入力しました → {st.session_state['last_parse_summary']}")
 
         # 宛名・案件名（全タブ連動）
         col_c_name, col_c_hon = st.columns([3, 1])
